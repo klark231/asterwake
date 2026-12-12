@@ -1,0 +1,100 @@
+# Asterwake test app for Resident Evil Requiem (0400A58024718000): dev.nxnative.android.requiem, "Asterwake requiem", one game, debug-signed (a stable debug key from the
+# DEBUG_KEYSTORE_BASE64 secret, so each build installs over the last), no Turnip driver needed.
+#   push to requiem-test or workflow_dispatch → build, APK as an artifact
+# The on-device packer's stage (android/ondevice/build.sh) is built on Linux and cached by the hash of everything that goes into it.
+name: Requiem APK
+
+on:
+  push:
+    branches: [requiem-test]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: requiem-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GAME: 0400A58024718000
+  APP: requiem
+  NDK_VERSION: 28.2.13676358
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zsh ninja-build > /dev/null
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" "cmake;3.22.1" "platforms;android-36" "build-tools;36.0.0" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          # NativeAOT strips the translator with objcopy: give it the NDK's llvm-objcopy, which knows arm64 ELF
+          mkdir -p "$RUNNER_TEMP/bin"
+          ln -sf "$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objcopy" "$RUNNER_TEMP/bin/objcopy"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Packer stage (cache)
+        id: stage
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/packwork/stage
+          key: stage-v1-${{ env.NDK_VERSION }}-${{ hashFiles('android/ondevice/**', 'dm/gfx/tools/dmsh_xlate/**', 'dm/gfx/tools/dmsh_xlate_android/**', 'dm/gfx/tools/xlate_tree.py', 'dm/third_party/ryujinx/**') }}
+
+      - name: Build the packer stage
+        if: steps.stage.outputs.cache-hit != 'true'
+        run: |
+          zsh android/ondevice/build.sh "$RUNNER_TEMP/packwork" || {
+            for f in "$RUNNER_TEMP"/packwork/*.log "$RUNNER_TEMP"/packwork/build/*.log "$RUNNER_TEMP"/packwork/spvtools/*.log; do
+              [ -f "$f" ] && { echo "::group::$f"; tail -60 "$f"; echo "::endgroup::"; }
+            done
+            exit 1; }
+
+      - name: Stable debug key
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+            mkdir -p ~/.android; echo "$DEBUG_KEYSTORE_BASE64" | base64 -d > ~/.android/debug.keystore
+            echo "using the stored debug key"
+          else
+            echo "::warning::no DEBUG_KEYSTORE_BASE64 secret: this build gets a fresh debug key, so it will not install over an older build"
+          fi
+
+      - name: Build the APK
+        working-directory: android/app
+        run: |
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          ./gradlew --no-daemon --stacktrace apk \
+            -PnxPackStage="$RUNNER_TEMP/packwork/stage" \
+            -PnxGames="$GAME" -PnxApp="$APP" -PnxLsfg=false \
+            -PnxVersion="0.0-${GITHUB_SHA::7}" -PnxVersionCode="$((GITHUB_RUN_NUMBER + 1000))"
+
+      - name: Collect the APK
+        run: |
+          mkdir -p dist; cp android/app/out/nxnative-android-$APP.apk "dist/Asterwake-Requiem-${GITHUB_SHA::7}.apk"
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Asterwake-Requiem-${{ github.sha }}
+          path: dist/*.apk
