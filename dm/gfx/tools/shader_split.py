@@ -949,6 +949,8 @@ def linkdata_shaders(path, rel, rng, out):
 
 KPKA = b'KPKA'
 KPKA_BLOCKS = 0x20         # header feature: a block table follows the entries
+KPKA_REMAP = 0x40          # header feature (Resident Evil Requiem's update PAKs, 0x60): a u64 count and that many remap records sit between the entries and the block table
+KPKA_EXTRA = 0x50          # features that add tables after the entries: the entry table itself is unchanged
 KPKA_IN_BLOCKS = 0x1000000   # entry attribute: the entry's data is in the block table's blocks
 SDF_STAGES = ['vs', 'hs', 'ds', 'gs', 'ps', 'cs']   # an SDF entry's stage offsets, in BNSH order
 def kpka_entries(path):
@@ -960,7 +962,7 @@ def kpka_entries(path):
         h = f.read(16)
         if h[:4] != KPKA: return None
         ver, feat, n = h[4], struct.unpack_from('<H', h, 6)[0], struct.unpack_from('<I', h, 8)[0]
-        if ver != 4 or feat & ~KPKA_BLOCKS: red(f'{path}: PAK version {ver}, features {feat:#x}: only version 4 with a plain entry table, or with a block table (0x20), is known')
+        if ver != 4 or feat & ~(KPKA_BLOCKS | KPKA_EXTRA): red(f'{path}: PAK version {ver}, features {feat:#x}: only version 4 with a plain entry table, or with a block table (0x20) and the extra tables 0x10 / 0x40, is known')
         t = f.read(0x30 * n)
     return [e[:5] for e in struct.iter_unpack('<Qqqqqq', t)]
 
@@ -972,8 +974,11 @@ def kpka_blocks(path):
     stored length is the sum of its blocks' stored lengths. → (block length, [(offset, stored length)]), or None"""
     with open(path, 'rb') as f:
         h = f.read(16)
-        if h[:4] != KPKA or not struct.unpack_from('<H', h, 6)[0] & KPKA_BLOCKS: return None
+        feat = struct.unpack_from('<H', h, 6)[0]
+        if h[:4] != KPKA or not feat & KPKA_BLOCKS: return None
         f.seek(16 + 0x30 * struct.unpack_from('<I', h, 8)[0])
+        if feat & KPKA_REMAP:
+            if struct.unpack('<Q', f.read(8))[0]: return None   # remap records of an unknown length precede the block table: its entries in blocks are not read
         bl, nb = struct.unpack('<II', f.read(8))
         return bl, [(b & (1 << 42) - 1, b >> 42) for b in struct.unpack(f'<{nb}Q', f.read(8 * nb))]
 
@@ -1003,7 +1008,7 @@ def kpka_data(d, e, head=None, blocks=None):
         return zstd.ZstdDecompressor().decompress(raw, max_length=head)
     red(f'PAK entry {e[0]:016x}: compression {attr & 0xf} is not known')
 
-def kpka_jobs(files, parts=64):
+def kpka_jobs(files, parts=256):
     """The game reads its PAKs as one view: a path in a later patch PAK (re_chunk_000.pak.patch_NNN.pak, in name order after re_chunk_000.pak) replaces the same path hash in earlier ones.
     Only the newest copy of each path is scanned, so shaders of replaced files do not enter the tables. → ([(path, rel, entries), …] in about equal stored sizes, the PAK paths taken)"""
     paks = [(p, r) for p, r in files if p.endswith('.pak') and kpka_entries(p) is not None]
@@ -1064,6 +1069,7 @@ def kpka_shaders(path, rel, ents, out):
     with open(path, 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
         for e in ents:
             if e[3] < 0x10: continue
+            if e[4] & KPKA_IN_BLOCKS and not blocks: continue
             head = kpka_data(d, e, 4, blocks)
             if head == b'SDF\0': out.extend(sdf_shaders(kpka_data(d, e, blocks=blocks), f'/{rel}#{e[0]:016x}'))
             elif head == OCIO: out.extend(ocio_shaders(kpka_data(d, e, blocks=blocks), f'/{rel}#{e[0]:016x}'))
