@@ -506,6 +506,8 @@ def job_for(key, name, rec, w):
         c1 = dmsh_ampere.c1_segment(rec[ci:], code)
         code = code[:dmsh_ampere.inst_len(rec[ci:])]
         extra['arch'] = 'sm86'
+        bank = {'vs': 25, 'hs': 26, 'ms': 26, 'ds': 27, 'gs': 28, 'ps': 29}.get(stage)   # the graphics stage's own buffer bank (InstEmitAmpere.cs AStageBlock)
+        if bank: extra['stage_bank'] = bank
         # compute lays out its driver constants in c[0] per shader: the control section gives its push constants' words (+0xa9), counts its uniform buffer, storage
         # buffer, texture, separate texture and separate sampler entries (+0xb1, +0xb2, +0xb3, +0xb4, +0xb5; images, +0xb6, come last) and gives the size (+0xba);
         # the translator maps them to c[24] and NVN's fixed tables (InstEmitAmpere.cs AMapC0). Graphics keeps NVN's tables
